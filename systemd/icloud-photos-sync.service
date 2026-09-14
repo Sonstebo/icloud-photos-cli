@@ -1,9 +1,23 @@
 [Unit]
 Description=Keep the iCloud photo catalogue, index and GUI library up to date
 After=network-online.target
+# Indexing a library costs real energy: about 13 W on the GPU and 27 W on the CPU,
+# against 6-8 W idle. On battery the pass is skipped and the next one picks it up.
+ConditionACPower=true
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/photos --json refresh
 Nice=10
 IOSchedulingClass=idle
+# The CPU fallback pins every core; leave half the machine to whoever is using it.
+CPUQuota=400%
+# When memory runs out anyway, this job is the one to lose: it resumes from where it
+# stopped next hour, and whatever else is running on the machine does not.
+OOMScoreAdjust=500
+# Shares of total memory rather than fixed sizes, so the same limit is right on an
+# 8 GB laptop and a 64 GB desktop: reclaim starts at MemoryHigh and the run is
+# throttled instead of growing until the kernel picks a victim.
+MemoryHigh=35%
+MemoryMax=50%
+MemorySwapMax=0

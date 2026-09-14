@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `refresh` indexes at most 2000 images a pass (`--index-limit`, `0` for no
+  bound), so an hourly pass always reaches the GUI export and a first library
+  is worked off a slice at a time; its index step may use the GPU like `index`.
+- The systemd unit runs on mains power only, is capped at four cores, bounds
+  memory as a share of the machine's, and is the first thing the kernel kills.
+
 ## 0.2.0 (2026-09-08)
 
 First public release, https://github.com/Sonstebo/icloud-photos-cli.

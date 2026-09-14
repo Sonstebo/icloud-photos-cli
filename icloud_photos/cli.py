@@ -54,9 +54,10 @@ class App:
                  models_factory: Callable[["App"], Any] | None = None) -> None:
         self.json = json_mode
         self._models: Any = None
-        # Only the index worker takes the GPU: a query's text embedding is tiny, and a
+        # Only the index pass takes the GPU: a query's text embedding is tiny, and a
         # second process mapping the models on the GPU while the worker holds it has
-        # failed on Vulkan under memory pressure (2026-09-08).
+        # failed on Vulkan under memory pressure (2026-09-08). `refresh` indexes with
+        # the same code under the same lock, so it is the index pass too.
         self.gpu_allowed = False
         self._models_factory = models_factory or (lambda app: OnnxModels(
             app.paths.models_dir, compute=str(app.config.values.get("compute", "auto")) if app.gpu_allowed else "cpu",
@@ -468,6 +469,15 @@ def cmd_jobs(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+# One hourly pass indexes at most this many images. A first library is a backlog of
+# a hundred thousand or more: unbounded, the pass never reaches the GUI export, the
+# next hour finds it still going, and the machine stays pinned for days. At the
+# measured 0.29 s per image on the GPU (0.5 on the CPU) this is 10-17 minutes, and
+# the whole list of what is left costs ~3 KB of memory per row to fetch.
+# `--index-limit 0` lifts the bound for a run that is meant to go on for hours.
+REFRESH_INDEX_LIMIT = 2000
+
+
 def cmd_refresh(app: App, args: argparse.Namespace) -> int:
     """sync, index what is new, and update the GUI library: what the timer runs."""
     steps: dict[str, Any] = {}
@@ -489,13 +499,14 @@ def cmd_refresh(app: App, args: argparse.Namespace) -> int:
         "SELECT COUNT(*) FROM assets a WHERE a.kind='image' AND a.hidden=0 AND a.missing_since IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM index_state s WHERE s.asset_id=a.id)").fetchone()[0]
     if (pid := _pid(app.paths.index_lock)) is not None:
-        steps["index"] = {"todo": todo, "skipped": f"an index run is already going (pid {pid})"}
+        steps["index"] = {"todo": todo, "backlog": todo, "skipped": f"an index run is already going (pid {pid})"}
     elif args.no_index or not todo:
-        steps["index"] = {"todo": todo, "skipped": "nothing new" if not todo else "--no-index"}
+        steps["index"] = {"todo": todo, "backlog": todo, "skipped": "nothing new" if not todo else "--no-index"}
     else:
         app.paths.index_lock.write_text(str(os.getpid()))
         try:
             steps["index"] = indexing.index(app.catalog, app.adapter, app.cache, app.models, limit=args.index_limit)
+            steps["index"]["backlog"] = todo      # what was waiting before this pass, bound or no bound
         except ModelsMissing as err:
             steps["index"] = {"skipped": str(err)}
         finally:
@@ -1421,7 +1432,9 @@ def build_parser() -> argparse.ArgumentParser:
                                    "index run over whatever it added, and an export to the GUI library when one "
                                    "exists. This is what the systemd timer runs.")
     s.add_argument("--no-index", action="store_true", help="skip the index run")
-    s.add_argument("--index-limit", type=int, help="index at most N new images this pass")
+    s.add_argument("--index-limit", type=int, default=REFRESH_INDEX_LIMIT, metavar="N",
+                   help=f"index at most N images this pass (default {REFRESH_INDEX_LIMIT}, 0 for no bound); "
+                        "the rest waits for the next pass")
     s.set_defaults(fn=cmd_refresh)
 
     s = sub.add_parser("faces", help="faces found in photos; assign or clear a person")
@@ -1636,7 +1649,7 @@ def main(argv: list[str] | None = None, adapter_factory: Callable[[App], Adapter
          models_factory: Callable[[App], Any] | None = None) -> int:
     args = build_parser().parse_args(argv)
     app = App(args.json, adapter_factory, models_factory)
-    app.gpu_allowed = args.fn is cmd_index
+    app.gpu_allowed = args.fn in (cmd_index, cmd_refresh)
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         return args.fn(app, args)

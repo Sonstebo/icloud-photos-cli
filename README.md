@@ -26,9 +26,10 @@ at a fraction of the CPU's energy: on an Apple M1 under Asahi Linux the face
 pass draws about 12 W instead of 27 W for the same work, and is slightly
 faster. `config set compute auto|cpu|gpu` chooses; `auto` (the default) uses
 the GPU when the provider imports and a small convolution on it matches the
-CPU, and says why in `photos status` when it does not. Only `index` uses the GPU;
-queries embed their text on the CPU so they never compete with a running
-index worker. Nothing else changes:
+CPU, and says why in `photos status` when it does not. Only the index pass uses
+the GPU (`index`, and the index step of `refresh`, which is the same worker under
+the same lock); queries embed their text on the CPU so they never compete with a
+running index worker. Nothing else changes:
 embeddings from either path compare at cosine 1.0000.
 
 Until the provider's next release, the published Linux arm64 wheel crashes on
@@ -105,6 +106,15 @@ cp systemd/icloud-photos-sync.* ~/.config/systemd/user/
 systemctl --user enable --now icloud-photos-sync.timer   # hourly, incremental
 ```
 
+Each pass syncs, indexes at most 2000 images and exports to the GUI library, so
+it finishes well inside the hour and a first library's backlog is worked off a
+slice at a time. The unit runs on mains power only (`ConditionACPower=true`) and
+is capped at four cores: indexing draws about 13 W on the GPU and 27 W on the
+CPU against 6-8 W idle, which is most of a laptop battery for a whole library.
+Memory is bounded as a share of the machine's (throttled at 35%, killed at 50%),
+and if the machine runs out anyway the kernel is told to take this job first;
+it resumes where it stopped on the next pass.
+
 ## Commands
 
 | Command | What it does | Network |
@@ -124,7 +134,7 @@ systemctl --user enable --now icloud-photos-sync.timer   # hourly, incremental
 | `collection list\|create\|delete\|add\|remove\|show` | ordered sets of ids for a project | no |
 | `people [--all]` | people from iCloud's People album, with photos found per person | no |
 | `index [--limit N] [--seed] [--rematch] [--threshold T] [--fetch-models] [--background]` | CLIP embeddings and faces | yes |
-| `refresh [--no-index] [--index-limit N]` | sync, index what is new, update the GUI library | yes |
+| `refresh [--no-index] [--index-limit N]` | sync, index what is new (at most 2000 images a pass, `0` for no bound), update the GUI library | yes |
 | `edit ID PROMPT [--out DIR] [--timeout N]` | ask an agent to change a photo; the result is a new file on disk | yes |
 | `lap-export [--library P] [--root P] [--limit N] [--fetch-thumbs] [--open-version V]` | write the catalogue into the GUI's library | only with `--fetch-thumbs` |
 | `lap-fetch PATH` | fetch the file behind one GUI entry (the app's fetch-on-open command) | yes |

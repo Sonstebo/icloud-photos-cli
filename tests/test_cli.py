@@ -527,6 +527,33 @@ class CliTest(unittest.TestCase):
         self.assertEqual((r["index"]["done"], r["index"]["failed"]), (6, 1))
         self.assertEqual(self.j("cache", "status")[0]["files"], 0)
 
+    def test_refresh_indexes_a_bounded_slice_and_lets_it_use_the_gpu(self):
+        models, _ = self.with_models()
+        from icloud_photos import lap as lap_export
+        real = lap_export.default_library
+        lap_export.default_library = lambda: None      # a GUI library on this machine is not the test's to write
+        self.addCleanup(setattr, lap_export, "default_library", real)
+        gpu = []
+
+        def refresh(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main(["--json", "refresh", *flags], adapter_factory=lambda app: self.cloud,
+                              models_factory=lambda app: (gpu.append(app.gpu_allowed), models)[1])
+            self.assertEqual(rc, 0, f"flags={flags}\nstdout={out.getvalue()}\nstderr={err.getvalue()}")
+            return json.loads(out.getvalue())
+
+        # 7 images, three at a time: each pass finishes and reaches the GUI step, the rest waits
+        first = refresh("--index-limit", "3")
+        self.assertEqual((first["index"]["backlog"], first["index"]["todo"], first["index"]["done"]), (7, 3, 3))
+        self.assertEqual(first["gui"], {"skipped": "no GUI library on this machine"})
+        self.assertEqual([(r["index"]["backlog"], r["index"]["done"])
+                          for r in (refresh("--index-limit", "3"), refresh("--index-limit", "3"))],
+                         [(4, 3), (1, 1)])
+        self.assertEqual(refresh()["index"], {"todo": 0, "backlog": 0, "skipped": "nothing new"})
+        self.assertEqual(gpu, [True, True, True])      # the index pass, whatever command it was reached from
+        self.assertEqual(cli.build_parser().parse_args(["refresh"]).index_limit, cli.REFRESH_INDEX_LIMIT)
+
     # --- status, errors, help ----------------------------------------------
     def test_status_reports_without_a_sync_and_after_one(self):
         s, _ = self.j("status")
