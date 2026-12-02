@@ -5,6 +5,13 @@
 - `refresh` indexes at most 2000 images a pass (`--index-limit`, `0` for no
   bound), so an hourly pass always reaches the GUI export and a first library
   is worked off a slice at a time; its index step may use the GPU like `index`.
+- `lap-export` writes thumbnails as files in the app's thumbnail cache, the
+  database row holding only their key, and skips unchanged ones. Thumbnail
+  blobs left by earlier exports are moved out on the next export. Browsing
+  no longer waits on a database write per tile, and the library database
+  shrinks by the size of its thumbnails (11 GB to 1.8 GB here) after a VACUUM.
+- The timer starts its first pass five minutes after the user manager starts
+  (`OnStartupSec`), not after boot, which a later login had already passed.
 - The systemd unit runs on mains power only, is capped at four cores, bounds
   memory as a share of the machine's, and is the first thing the kernel kills.
 

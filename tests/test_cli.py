@@ -701,6 +701,87 @@ class ComputeTests(unittest.TestCase):
 
 
 
+class LapThumbTests(unittest.TestCase):
+    """Thumbnails go to lap's cache as files; blobs from older exports are moved, never dropped."""
+
+    def setUp(self):
+        import sqlite3, tempfile
+        from icloud_photos.lap import LapLibrary
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        db = base / "data" / "com.example.app" / "libraries" / "default.db"
+        db.parent.mkdir(parents=True)
+        con = sqlite3.connect(db)
+        con.executescript(Path(__file__).with_name("fixtures").joinpath("lap_schema.sql").read_text())
+        con.close()
+        self.thumb_dir = base / "thumbs"
+        self.lap = LapLibrary(db, base / "root", thumb_dir=self.thumb_dir)
+        self.album = self.lap.album_id()
+        folder = self.lap.folder_id(self.album, base / "root" / "2020", True)
+        self.fid = self.lap.upsert_file(folder, "A@IMG_1.HEIC", {"size": 1})
+        self.png = self.lap.upsert_file(folder, "B@IMG_2.PNG", {"size": 1})
+
+    def tearDown(self):
+        self.lap.close()
+        self.tmp.cleanup()
+
+    def jpeg(self, color):
+        import io
+        from PIL import Image
+        out = io.BytesIO()
+        Image.new("RGB", (40, 30), color).save(out, "JPEG")
+        return out.getvalue()
+
+    def row(self, fid):
+        return self.lap.db.execute("SELECT * FROM athumbs WHERE file_id=?", (fid,)).fetchone()
+
+    def test_default_dir_follows_the_apps_cache_layout(self):
+        import os
+        from unittest import mock
+        from icloud_photos.lap import thumb_cache_dir
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "/c"}):
+            self.assertEqual(thumb_cache_dir(Path("/d/com.x.y/libraries/default.db")), Path("/c/com.x.y/default"))
+        self.assertEqual(thumb_cache_dir(Path("/t/lap.db")), Path("/t/lap.thumbs"))
+
+    def test_put_writes_a_file_once_and_replaces_it_when_the_source_changes(self):
+        import os
+        src = Path(self.tmp.name) / "t.jpg"
+        src.write_bytes(self.jpeg("red"))
+        self.assertTrue(self.lap.put_thumb(self.fid, self.album, "A@IMG_1.HEIC", src, None))
+        first = self.row(self.fid)
+        self.assertIsNone(first["thumb_data"])
+        self.assertTrue(first["thumb_key"].startswith("i"))
+        old = self.lap.thumb_path(self.album, "A@IMG_1.HEIC", first["thumb_key"])
+        self.assertEqual(old.suffix, ".jpg")
+        self.assertEqual(old.read_bytes(), src.read_bytes())
+        self.assertFalse(self.lap.put_thumb(self.fid, self.album, "A@IMG_1.HEIC", src, None))
+        src.write_bytes(self.jpeg("blue"))
+        os.utime(src, ns=(1, 1))
+        self.assertTrue(self.lap.put_thumb(self.fid, self.album, "A@IMG_1.HEIC", src, None))
+        new = self.lap.thumb_path(self.album, "A@IMG_1.HEIC", self.row(self.fid)["thumb_key"])
+        self.assertTrue(new.exists())
+        self.assertFalse(old.exists())
+
+    def test_png_entries_get_the_extension_the_app_reads(self):
+        src = Path(self.tmp.name) / "t.jpg"
+        src.write_bytes(self.jpeg("red"))
+        self.lap.put_thumb(self.png, self.album, "B@IMG_2.PNG", src, None)
+        self.assertEqual(self.lap.thumb_path(self.album, "B@IMG_2.PNG", self.row(self.png)["thumb_key"]).suffix, ".png")
+
+    def test_blobs_are_moved_out_with_their_bytes(self):
+        data = self.jpeg("green")
+        self.lap.db.execute("INSERT INTO athumbs (file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at) "
+                            "VALUES (?,0,?,NULL,1,512,1)", (self.fid, data))
+        self.lap.db.execute("INSERT INTO athumbs (file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at) "
+                            "VALUES (?,1,NULL,NULL,1,512,1)", (self.png,))
+        self.assertEqual(self.lap.move_thumb_blobs(self.album, batch=1), 1)
+        r = self.row(self.fid)
+        self.assertIsNone(r["thumb_data"])
+        self.assertEqual(self.lap.thumb_path(self.album, "A@IMG_1.HEIC", r["thumb_key"]).read_bytes(), data)
+        self.assertEqual(self.row(self.png)["error_code"], 1)
+        self.assertEqual(self.lap.move_thumb_blobs(self.album), 0)
+
+
 class LapExportTests(unittest.TestCase):
     """The export is checked against lap's real schema (tests/fixtures/lap_schema.sql)."""
 
@@ -743,6 +824,18 @@ class LapExportTests(unittest.TestCase):
             self.assertEqual(len(links), r["linked"])
             bbox = json.loads(con.execute("SELECT bbox FROM faces LIMIT 1").fetchone()[0])
             self.assertEqual(set(bbox), {"x", "y", "width", "height", "confidence"})
+            # thumbnails are files in the app's thumbnail cache, the rows holding only their key
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM athumbs WHERE thumb_data IS NOT NULL").fetchone()[0], 0)
+            album_id = con.execute("SELECT id FROM albums").fetchone()[0]
+            keys = [k for (k,) in con.execute("SELECT thumb_key FROM athumbs WHERE error_code=0")]
+            self.assertEqual(len(keys), r["thumbs"])
+            thumbs = lap_db.parent / "lap.thumbs" / str(album_id)
+            self.assertTrue(all((thumbs / k[:2] / f"{k}.jpg").exists() for k in keys))
+            con.close()
+            again, _ = t.run_ix("lap-export", "--library", str(lap_db), "--root", str(root), models=models)
+            self.assertEqual(again.get("thumbs_written", 0), 0)   # nothing unchanged is rewritten
+            self.assertEqual(again["thumbs"], r["thumbs"])
+            con = sqlite3.connect(lap_db)
             # lap-fetch: an entry whose file is missing gets its rendition fetched and linked
             folder, name = con.execute("SELECT b.path, a.name FROM afiles a JOIN afolders b ON a.folder_id=b.id WHERE a.file_type=1 LIMIT 1").fetchone()
             entry = Path(folder) / name

@@ -26,6 +26,8 @@ class CloudError(Exception):
 
 T = TypeVar("T")
 RETRY_DELAYS: tuple[float, ...] = (2, 5, 15, 45, 120)
+# short: someone is waiting on an opened photo
+PHOTOS_SERVICE_DELAYS: tuple[float, ...] = (1, 2, 3, 5, 8)
 
 
 def retry(fn: Callable[[], T], what: str, delays: Sequence[float] = RETRY_DELAYS,
@@ -204,8 +206,20 @@ class ICloudAdapter:
         return self._api
 
     def photos(self) -> Any:
+        # After a new login Apple re-indexes the library for the session and, for a while,
+        # answers about every other request with "not finished indexing" (seen 2026-10-11:
+        # failed, ok, failed seconds apart). A fetch-on-open is asked once per photo, so a
+        # short retry here is what makes it succeed instead of the app showing an error.
+        # Each attempt opens the session afresh: retried on one session object the answer
+        # stayed "not finished indexing" six times running while new processes got through.
         if self._photos is None:
-            self._photos = self.api().photos
+            self.api()   # outside the retry: not being logged in is not transient
+
+            def attempt() -> Any:
+                self._api = None
+                return self.api().photos
+
+            self._photos = retry(attempt, "photos service", PHOTOS_SERVICE_DELAYS)
         return self._photos
 
     def auth_status(self) -> dict[str, Any]:

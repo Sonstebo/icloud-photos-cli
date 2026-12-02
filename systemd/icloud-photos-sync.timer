@@ -2,7 +2,7 @@
 Description=Refresh the iCloud photo library every hour
 
 [Timer]
-OnBootSec=5min
+OnStartupSec=5min
 OnUnitActiveSec=1h
 Persistent=true
 
